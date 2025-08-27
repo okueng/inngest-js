@@ -30,6 +30,7 @@
 import {
   getHeader,
   getQuery,
+  readBody,
   readRawBody,
   send,
   setHeaders,
@@ -95,10 +96,23 @@ export const serve = (
     ...options,
     handler: (event: H3Event<EventHandlerRequest>) => {
       return {
-        body: () => {
-          // For streaming requests, we need to read the raw body
-          // The InngestCommHandler will determine if streaming should be used
-          return readRawBody(event, "utf8").catch(() => undefined);
+        body: async () => {
+          // Try to parse as JSON first (for normal requests)
+          // Fall back to raw body for streaming requests
+          try {
+            const rawBody = await readRawBody(event, "utf8");
+            if (!rawBody) return undefined;
+            
+            // Try to parse as JSON
+            return JSON.parse(rawBody);
+          } catch {
+            // If JSON parsing fails, try readBody (H3's built-in parser)
+            try {
+              return await readBody(event);
+            } catch {
+              return undefined;
+            }
+          }
         },
         headers: (key) => getHeader(event, key),
         method: () => event.method,
