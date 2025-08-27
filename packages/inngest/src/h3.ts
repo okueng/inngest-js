@@ -30,7 +30,7 @@
 import {
   getHeader,
   getQuery,
-  readBody,
+  readRawBody,
   send,
   setHeaders,
   type EventHandlerRequest,
@@ -42,6 +42,15 @@ import {
 } from "./components/InngestCommHandler.js";
 import { processEnv } from "./helpers/env.js";
 import { type SupportedFrameworkName } from "./types.js";
+
+/**
+ * Extended Node.js ServerResponse interface that may include optional methods
+ * like flush and flushHeaders depending on the Node.js version.
+ */
+interface ExtendedServerResponse {
+  flush?: () => void;
+  flushHeaders?: () => void;
+}
 
 /**
  * The name of the framework, used to identify the framework in Inngest
@@ -86,7 +95,11 @@ export const serve = (
     ...options,
     handler: (event: H3Event<EventHandlerRequest>) => {
       return {
-        body: () => readBody(event),
+        body: () => {
+          // For streaming requests, we need to read the raw body
+          // The InngestCommHandler will determine if streaming should be used
+          return readRawBody(event, "utf8").catch(() => undefined);
+        },
         headers: (key) => getHeader(event, key),
         method: () => event.method,
         url: () => {
@@ -111,6 +124,54 @@ export const serve = (
           res.statusCode = actionRes.status;
           setHeaders(event, actionRes.headers);
           return send(event, actionRes.body);
+        },
+        transformStreamingResponse: async ({ body, headers, status }) => {
+          const { res } = event.node;
+          const extendedRes = res as typeof res & ExtendedServerResponse;
+
+          // Set status and headers for streaming response
+          res.statusCode = status;
+
+          // Set essential headers for streaming
+          res.setHeader("Content-Type", "text/event-stream");
+          res.setHeader("Cache-Control", "no-cache, no-transform");
+          res.setHeader("Connection", "keep-alive");
+          res.setHeader("Transfer-Encoding", "chunked");
+          res.setHeader("X-Accel-Buffering", "no"); // Disable buffering for proxies
+
+          // Set any additional headers from the response
+          for (const [name, value] of Object.entries(headers)) {
+            res.setHeader(name, value);
+          }
+
+          // Flush headers if supported
+          if (typeof extendedRes.flushHeaders === "function") {
+            extendedRes.flushHeaders();
+          }
+
+          // Read from the stream and write to the response
+          const reader = body.getReader();
+          try {
+            let done = false;
+            while (!done) {
+              const result = await reader.read();
+              done = result.done;
+              if (!done && result.value) {
+                res.write(result.value);
+                // Flush the response if supported
+                if (typeof extendedRes.flush === "function") {
+                  extendedRes.flush();
+                }
+              }
+            }
+            res.end();
+          } catch (error) {
+            if (error instanceof Error) {
+              res.destroy(error);
+            } else {
+              res.destroy(new Error(String(error)));
+            }
+          }
         },
       };
     },
